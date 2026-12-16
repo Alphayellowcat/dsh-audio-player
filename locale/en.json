@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session audio player",
+    "description": "Shows delivered MP3 files as inline audio players and opens other audio files in an independent right-side preview. Supports simultaneous players, seeking, and right-sidebar playback."
+  }
+}
