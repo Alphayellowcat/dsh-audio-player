@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
     const NODE_KIND = `${PACKAGE}:audio-cards`
     const STREAM_ROUTE = '/api/dsh-audio-viewer-91564f83/attachment'
     const WORKSPACE_AUDIO_ROUTE = '/api/dsh-audio-viewer-91564f83/file'
+    const STREAM_INFO_ROUTE = '/api/dsh-audio-viewer-91564f83/stream-info'
     const STORAGE_PREFIX = 'dsh.audio-viewer.91564f83.v1'
     const DB_NAME = 'dsh-audio-viewer-91564f83'
     const STORE_NAME = 'local-audio'
@@ -521,6 +522,64 @@ window.__ModuleLoader__.load({
       }
     }
 
+    let mediaServerCache = null
+    let mediaServerPromise = null
+
+    function loadMediaServer() {
+      if (mediaServerCache !== null) return Promise.resolve(mediaServerCache)
+      if (mediaServerPromise !== null) return mediaServerPromise
+      const base = hostBase()
+      if (typeof base !== 'string' || base === '') return Promise.reject(new Error('media server URL unavailable'))
+      let url
+      try {
+        url = new URL(STREAM_INFO_ROUTE, base).href
+      } catch {
+        return Promise.reject(new Error('media server URL invalid'))
+      }
+      mediaServerPromise = fetch(url, { credentials: 'same-origin', cache: 'no-store' })
+        .then(response => {
+          if (!response.ok) throw new Error(`media server info ${response.status}`)
+          return response.json()
+        })
+        .then(info => {
+          if (info === null || typeof info !== 'object'
+            || typeof info.baseUrl !== 'string' || typeof info.token !== 'string') {
+            throw new Error('media server info invalid')
+          }
+          mediaServerCache = { baseUrl: info.baseUrl, token: info.token }
+          return mediaServerCache
+        })
+        .catch(error => {
+          mediaServerPromise = null
+          throw error
+        })
+      return mediaServerPromise
+    }
+
+    function useMediaServer() {
+      const [state, setState] = useState(() => mediaServerCache === null
+        ? { status: 'loading', info: null }
+        : { status: 'ready', info: mediaServerCache })
+      useEffect(() => {
+        if (mediaServerCache !== null) {
+          setState({ status: 'ready', info: mediaServerCache })
+          return undefined
+        }
+        let alive = true
+        loadMediaServer().then(
+          info => { if (alive) setState({ status: 'ready', info }) },
+          () => { if (alive) setState({ status: 'error', info: null }) },
+        )
+        return () => { alive = false }
+      }, [])
+      return state
+    }
+
+    function loopbackFileUrl(info, sessionId, path) {
+      const query = new URLSearchParams({ token: info.token, sessionId, path })
+      return `${info.baseUrl}/file?${query.toString()}`
+    }
+
     /* --------------------------------------------------------------------- */
     /* Local, Session-partitioned playback positions                         */
     /* --------------------------------------------------------------------- */
@@ -966,6 +1025,8 @@ window.__ModuleLoader__.load({
 
       const mediaSrc = sourceKind === 'local' || sourceKind === 'file'
         ? (typeof source.url === 'string' && source.url !== '' ? source.url : objectUrl)
+        : sourceKind === 'loopback'
+          ? source.url
         : sourceKind === 'workspace'
           ? workspaceAudioUrl(sessionId, source.path)
           : sourceKind === 'attachment'
@@ -1185,7 +1246,8 @@ window.__ModuleLoader__.load({
       const originLabel = source.kind === 'local'
         ? t('card.local')
         : source.kind === 'url' ? t('card.url')
-          : source.kind === 'file' || source.kind === 'workspace' ? t('card.deliverable') : t('card.file')
+          : source.kind === 'file' || source.kind === 'workspace' || source.kind === 'loopback'
+            ? t('card.deliverable') : t('card.file')
       const seekable = status !== 'error' && duration > 0 && Number.isFinite(duration)
       const shownTime = Math.min(currentTime, duration > 0 ? duration : currentTime)
       const totalText = duration > 0 ? formatTime(duration) : '--:--'
@@ -1502,107 +1564,63 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function AudioDocumentBody({ content, resourceAddress, sessionId, t, positionStore }) {
+    function AudioDocumentBody({ content, resourceAddress, t, positionStore }) {
       const name = resourceAudioName(resourceAddress)
       const mime = audioMimeFromName(name) ?? 'audio/*'
-      const data = content?.kind === 'bytes' ? content.data : null
-      const blob = useMemo(
-        () => data === null ? null : new Blob([data], { type: mime === 'audio/*' ? 'application/octet-stream' : mime }),
-        [data, mime],
-      )
+      const revision = content?.kind === 'renderer' ? content.revision : null
+      const file = resourceFileFromAddress(resourceAddress)
+      const media = useMediaServer()
+      useEffect(() => {
+        if (revision === null) return
+        if (media.status === 'ready' && file !== null) content.loaded?.('audio-loopback')
+        else if (media.status === 'error' || (media.status === 'ready' && file === null)) content.failed?.()
+      }, [revision, media.status, resourceAddress])
+      let body
+      if (media.status === 'loading') {
+        body = h('p', { className: 'dsh-audio-preview-note' }, t('player.loading'))
+      } else if (media.status === 'error' || file === null) {
+        body = h('p', { className: 'dsh-audio-preview-alert', role: 'alert' }, t('player.loadFailed'))
+      } else {
+        body = h(AudioPlayer, {
+          t, sessionId: file.sessionId, variant: 'preview', positionStore,
+          source: {
+            kind: 'loopback', key: `document:${resourceAddress}`, name, mime,
+            url: loopbackFileUrl(media.info, file.sessionId, file.path),
+          },
+          instanceKey: `document:${resourceAddress}`,
+        })
+      }
       return h('div', { className: 'dsh-audio-viewer dsh-audio-preview', 'data-dsh-audio-document': '' },
         h(StyleTag),
         h('div', { className: 'dsh-audio-preview-kicker' }, h(WaveIcon, { size: 16 }), h('span', null, t('preview.kicker'))),
-        blob === null
-          ? h('p', { className: 'dsh-audio-preview-note' }, t('player.loading'))
-          : h(AudioPlayer, {
-            t, sessionId, source: { kind: 'file', key: `document:${resourceAddress}`, name, mime, bytes: data.byteLength },
-            blob, variant: 'preview', positionStore, instanceKey: `document:${resourceAddress}`,
-          }),
+        body,
         h('p', { className: 'dsh-audio-preview-note' }, t('preview.note')),
       )
     }
 
-    function VideoDocumentBody({ content, resourceAddress, t, readAll, readRange }) {
+    function VideoDocumentBody({ content, resourceAddress, t }) {
       const name = resourceAudioName(resourceAddress)
       const mime = videoMimeFromName(name) ?? 'video/mp4'
       const revision = content?.kind === 'renderer' ? content.revision : null
-      const [view, setView] = useState({ status: 'loading', url: null, loaded: 0, total: 0 })
+      const file = resourceFileFromAddress(resourceAddress)
+      const media = useMediaServer()
       const [failed, setFailed] = useState(false)
 
       useEffect(() => {
-        let alive = true
-        const controller = new AbortController()
-        let objectUrl = null
         setFailed(false)
-        const run = async () => {
-          if (content?.kind === 'bytes' && content.data !== undefined) {
-            objectUrl = URL.createObjectURL(new Blob([content.data], { type: mime }))
-            if (!alive) return
-            setView({ status: 'ready', url: objectUrl, loaded: content.data.byteLength, total: content.data.byteLength })
-            return
-          }
-          if (content?.kind !== 'renderer') return
-          setView({ status: 'loading', url: null, loaded: 0, total: 0 })
-          try {
-            const file = resourceFileFromAddress(resourceAddress)
-            if (file === null) throw new Error('invalid file resource')
-            let parts
-            let loaded = 0
-            const whole = await readAll(file.sessionId, file.path, controller.signal)
-            if (whole?.ok === true && whole.value?.data !== undefined) {
-              parts = [whole.value.data]
-              loaded = whole.value.data.byteLength
-            } else {
-              parts = []
-              let total = 0
-              for (;;) {
-                const length = 1024 * 1024
-                const part = await readRange(file.sessionId, file.path, loaded, length, controller.signal)
-                if (part?.ok !== true || part.value?.data === undefined) throw new Error('video chunk read failed')
-                const bytes = part.value.data
-                if (typeof part.value.bytes === 'number') total = part.value.bytes
-                if (bytes.byteLength === 0) break
-                parts.push(bytes)
-                loaded += bytes.byteLength
-                if (alive) setView({ status: 'loading', url: null, loaded, total: total || loaded })
-                if (part.value.eof === true || bytes.byteLength < length) break
-              }
-              if (total > 0 && loaded !== total) throw new Error('video read was truncated')
-            }
-            if (!alive) return
-            objectUrl = URL.createObjectURL(new Blob(parts, { type: mime }))
-            setView({ status: 'ready', url: objectUrl, loaded, total: loaded })
-            content.loaded?.(`video:${loaded}`)
-          } catch {
-            if (!alive || controller.signal.aborted) return
-            setView({ status: 'error', url: null, loaded: 0, total: 0 })
-            content.failed?.()
-          }
-        }
-        void run()
-        return () => {
-          alive = false
-          controller.abort()
-          if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
-        }
-      }, [revision, resourceAddress, mime])
+        if (revision === null) return
+        if (media.status === 'ready' && file !== null) content.loaded?.('video-loopback')
+        else if (media.status === 'error' || (media.status === 'ready' && file === null)) content.failed?.()
+      }, [revision, media.status, resourceAddress])
 
-      const loadingText = view.total > 0
-        ? `${t('video.loading')} ${formatBytes(view.loaded)} / ${formatBytes(view.total)}`
-        : t('video.loading')
-      const body = view.status === 'loading'
-        ? h('p', { className: 'dsh-audio-preview-note' }, loadingText)
-        : view.status === 'error' || failed
-          ? h('div', { className: 'dsh-audio-preview-alert', role: 'alert' },
-            h('span', null, t('video.loadFailed')),
-            content?.kind === 'renderer' && typeof content.reload === 'function' && h('button', {
-              type: 'button', className: 'dsh-audio-link-button', onClick: () => content.reload(),
-            }, t('player.retry')),
-          )
+      const body = media.status === 'loading'
+        ? h('p', { className: 'dsh-audio-preview-note' }, t('video.loading'))
+        : media.status === 'error' || file === null || failed
+          ? h('p', { className: 'dsh-audio-preview-alert', role: 'alert' }, t('video.loadFailed'))
           : h('video', {
-            className: 'dsh-video-player', src: view.url, controls: true, playsInline: true,
-            preload: 'metadata', 'aria-label': t('video.title'),
+            className: 'dsh-video-player',
+            src: loopbackFileUrl(media.info, file.sessionId, file.path),
+            controls: true, playsInline: true, preload: 'metadata', 'aria-label': t('video.title'),
             onError: () => setFailed(true),
           })
 
@@ -1618,31 +1636,33 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function DeliveredAudioItem({ file, sessionId, t, positionStore, readBytes, openFile }) {
+    function DeliveredAudioItem({ file, sessionId, t, positionStore, openFile }) {
       const path = file.path
       const name = basenameOfPath(path)
       const mime = audioMimeFromName(name) ?? 'audio/*'
-      const cacheKey = `${sessionId}\u0000${path}`
-      const [full, setFull] = useState(() => deliveredAudioCache.get(cacheKey) ?? null)
-      useEffect(() => {
-        let alive = true
-        if (deliveredAudioCache.has(cacheKey)) {
-          setFull(deliveredAudioCache.get(cacheKey))
-          return undefined
-        }
-        loadDeliveredAudio(cacheKey, sessionId, path, mime, readBytes).then(entry => {
-          if (alive) setFull(entry)
-        }, () => {
-          // Keep the streaming player usable even if the background full read fails.
-        })
-        return () => { alive = false }
-      }, [cacheKey])
+      const media = useMediaServer()
+      if (media.status === 'loading') {
+        return h('div', { className: 'dsh-audio-player', 'data-audio-deliverable': '' },
+          h('div', { className: 'dsh-audio-info' },
+            h('div', { className: 'dsh-audio-heading' }, h('span', { className: 'dsh-audio-name' }, name)),
+            h('div', { className: 'dsh-audio-meta' }, h('span', null, t('player.loading'))),
+          ),
+        )
+      }
+      if (media.status === 'error') {
+        return h('div', { className: 'dsh-audio-player', 'data-audio-deliverable': '' },
+          h('div', { className: 'dsh-audio-info' },
+            h('div', { className: 'dsh-audio-heading' }, h('span', { className: 'dsh-audio-name' }, name)),
+            h('div', { className: 'dsh-audio-error', role: 'alert' }, t('player.loadFailed')),
+          ),
+        )
+      }
       return h(AudioPlayer, {
         t, sessionId, variant: 'card', positionStore,
-        source: full === null
-          ? { kind: 'workspace', key: `deliverable:${path}`, name, mime, path }
-          : { kind: 'file', key: `deliverable:${path}`, name, mime, bytes: full.bytes, url: full.url },
-        deferSeekUntilUpgrade: full === null,
+        source: {
+          kind: 'loopback', key: `deliverable:${path}`, name, mime,
+          url: loopbackFileUrl(media.info, sessionId, path),
+        },
         instanceKey: `deliverable:${path}`,
         onOpen: () => openFile(path),
         openLabel: t('player.openInPreview'),
@@ -1703,6 +1723,7 @@ window.__ModuleLoader__.load({
           ctx.remote.workspaceFiles.readBytes(sessionId, path, {}, signal)
         const readFileRange = (sessionId, path, offset, length, signal) =>
           ctx.remote.workspaceFiles.readBytes(sessionId, path, { range: { offset, length } }, signal)
+        if (typeof location !== 'undefined') void loadMediaServer().catch(() => {})
 
         ctx.effect(() => ctx.locale.register(NS, LOCALES), 'dsh-audio-viewer: dictionaries')
 
@@ -1823,7 +1844,7 @@ window.__ModuleLoader__.load({
           binaryExtensions: AUDIO_EXTENSIONS,
           priority: 'extension',
           title: () => t('preview.title'),
-          loading: 'bytes-complete',
+          loading: 'renderer',
           wrap: false,
         }), 'dsh-audio-viewer: audio document preview metadata')
         const AudioDocumentView = props => h(AudioDocumentBody, { ...props, positionStore })
@@ -1842,9 +1863,7 @@ window.__ModuleLoader__.load({
           loading: 'renderer',
           wrap: false,
         }), 'dsh-audio-viewer: video document preview metadata')
-        const VideoDocumentView = props => h(VideoDocumentBody, {
-          ...props, readAll: readFileBytes, readRange: readFileRange,
-        })
+        const VideoDocumentView = VideoDocumentBody
         ctx.slots.inject('sidebar.right.tab.document', () => ctx.slots.register({
           name: 'sidebar.right.tab.document', key: VIDEO_DOCUMENT_ID, locale: NS,
         }, VideoDocumentView))

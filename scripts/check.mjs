@@ -10,7 +10,7 @@ const read = path => readFileSync(resolve(root, path), 'utf8')
 const pkg = JSON.parse(read('package.json'))
 
 assert.equal(pkg.name, '@dsh-local/view-91564f83-10eb-4044-a494-6e6bdf0dde8e')
-assert.equal(pkg.version, '1.1.0')
+assert.equal(pkg.version, '1.2.0')
 assert.equal(pkg.private, true)
 assert.equal(pkg.type, 'module')
 assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')

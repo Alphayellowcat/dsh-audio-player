@@ -4,6 +4,7 @@ import { apply } from '../index.js'
 
 const ROUTE = '/api/dsh-audio-viewer-91564f83/attachment'
 const FILE_ROUTE = '/api/dsh-audio-viewer-91564f83/file'
+const STREAM_INFO_ROUTE = '/api/dsh-audio-viewer-91564f83/stream-info'
 const ID = 'a'.repeat(64)
 const NAME = 'voice sample.mp3'
 const BYTES = new TextEncoder().encode('0123456789abcdef')
@@ -13,6 +14,7 @@ function fixture({ events, bytes = BYTES } = {}) {
   const effects = []
   let route
   let fileRoute
+  let streamInfoRoute
   const calls = { readSession: 0, readFile: 0, stat: 0, readBytes: 0 }
   const ctx = {
     effect(fn, label) {
@@ -25,8 +27,9 @@ function fixture({ events, bytes = BYTES } = {}) {
         register(value) {
           if (value.path === ROUTE) route = value
           else if (value.path === FILE_ROUTE) fileRoute = value
+          else if (value.path === STREAM_INFO_ROUTE) streamInfoRoute = value
           else assert.fail(`unexpected route ${value.path}`)
-          return () => { route = undefined; fileRoute = undefined }
+          return () => { route = undefined; fileRoute = undefined; streamInfoRoute = undefined }
         },
       },
     },
@@ -84,7 +87,8 @@ function fixture({ events, bytes = BYTES } = {}) {
   apply(ctx)
   assert.ok(route)
   assert.ok(fileRoute)
-  return { route, fileRoute, ctx, calls }
+  assert.ok(streamInfoRoute)
+  return { route, fileRoute, streamInfoRoute, ctx, calls }
 }
 
 function request(query = { sessionId: 'session-1', attachmentId: ID, name: NAME, bytes: String(REF.bytes) }, init = {}) {

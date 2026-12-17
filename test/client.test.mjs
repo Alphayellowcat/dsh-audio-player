@@ -215,7 +215,7 @@ test('registers its own node, tail, document renderer, tab, title, and body with
   assert.ok(store.slots.has(`sidebar.right.pane.tab.title:${TAB_ID}`))
   assert.ok(store.slots.has(`sidebar.right.pane.tab:${TAB_ID}`))
   assert.deepEqual(store.documentPreviews.map(definition => [definition.id, definition.loading, definition.priority]), [
-    [`${PACKAGE}:audio-document`, 'bytes-complete', 'extension'],
+    [`${PACKAGE}:audio-document`, 'renderer', 'extension'],
     [`${PACKAGE}:video-document`, 'renderer', 'extension'],
   ])
   assert.ok(store.documentPreviews[0].extensions.includes('mp3'))

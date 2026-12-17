@@ -7,8 +7,12 @@
  * through ctx.attachments; it never accepts a filesystem path from the client.
  */
 
+import { createServer } from 'node:http'
+import { randomBytes } from 'node:crypto'
+
 const ROUTE = '/api/dsh-audio-viewer-91564f83/attachment';
 const FILE_ROUTE = '/api/dsh-audio-viewer-91564f83/file';
+const STREAM_INFO_ROUTE = '/api/dsh-audio-viewer-91564f83/stream-info';
 const AUDIO_CHUNK_BYTES = 1024 * 1024;
 
 const AUDIO_MIME = Object.freeze({
@@ -35,6 +39,12 @@ const AUDIO_MIME = Object.freeze({
   wma: 'audio/x-ms-wma',
 });
 
+const VIDEO_MIME = Object.freeze({
+  m4v: 'video/mp4',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+});
+
 const NO_STORE_HEADERS = Object.freeze({
   'Cache-Control': 'private, no-store',
   'X-Content-Type-Options': 'nosniff',
@@ -49,6 +59,11 @@ export const inject = ['connection', 'attachments', 'sessionQuery', 'workspaceFi
  * @param {object} ctx Host Context carrying connection, attachments and sessionQuery.
  */
 export function apply(ctx) {
+  let loopbackPromise
+  const getLoopback = () => {
+    if (loopbackPromise === undefined) loopbackPromise = startLoopbackServer(ctx)
+    return loopbackPromise
+  }
   ctx.effect(() => ctx.connection.fetch.register({
     path: ROUTE,
     methods: ['GET', 'HEAD'],
@@ -61,6 +76,38 @@ export function apply(ctx) {
     requestBody: 'buffered',
     fetch: request => serveWorkspaceAudio(ctx, request),
   }), 'dsh-audio-viewer: delivered audio stream route');
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: STREAM_INFO_ROUTE,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async () => {
+      try {
+        const media = await getLoopback()
+        return new Response(JSON.stringify(media.info), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json; charset=utf-8', ...NO_STORE_HEADERS },
+        })
+      } catch {
+        return new Response('media server unavailable', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', ...NO_STORE_HEADERS },
+        })
+      }
+    },
+  }), 'dsh-audio-viewer: loopback media server info')
+  ctx.effect(() => () => {
+    const pending = loopbackPromise
+    loopbackPromise = undefined
+    if (pending !== undefined) {
+      void pending.then(
+        media => {
+          media.server.close()
+          media.server.closeAllConnections?.()
+        },
+        () => {},
+      )
+    }
+  }, 'dsh-audio-viewer: close loopback media server')
 }
 
 /**
@@ -386,4 +433,219 @@ async function serveWorkspaceAudio(ctx, request) {
     if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
   }
   return new Response(data, { status, headers });
+}
+
+/**
+ * @param {string} name Display filename.
+ * @returns {string | undefined} Supported video MIME type.
+ */
+function videoMime(name) {
+  const dot = name.lastIndexOf('.');
+  if (dot < 0) return undefined;
+  return VIDEO_MIME[name.slice(dot + 1).toLowerCase()];
+}
+
+/** @param {string} name Potential workspace media filename. @returns {string | undefined} */
+function mediaMime(name) {
+  return audioMime(name) ?? videoMime(name);
+}
+
+/**
+ * Start an authenticated loopback HTTP media server. Unlike the DSH `/api`
+ * bridge this response carries an ordinary Content-Length, so Chromium marks
+ * the complete byte range seekable. It binds only to 127.0.0.1 and requires
+ * the per-activation random token before reading anything.
+ * @param {object} ctx Host Context.
+ * @returns {Promise<{server: import('node:http').Server, info: {baseUrl: string, token: string}}>}
+ */
+async function startLoopbackServer(ctx) {
+  const token = randomBytes(24).toString('hex');
+  const server = createServer((req, res) => {
+    void handleLoopbackRequest(ctx, token, req, res).catch(() => {
+      try {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end('media stream unavailable');
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      } catch {
+        // The connection is already gone.
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  server.unref?.();
+  const address = server.address();
+  if (address === null || typeof address === 'string') {
+    server.close();
+    throw new Error('loopback media server has no TCP address');
+  }
+  return {
+    server,
+    info: { baseUrl: `http://127.0.0.1:${address.port}`, token },
+  };
+}
+
+/**
+ * @param {object} ctx Host Context.
+ * @param {string} token Per-activation random capability.
+ * @param {import('node:http').IncomingMessage} req Node request.
+ * @param {import('node:http').ServerResponse} res Node response.
+ */
+async function handleLoopbackRequest(ctx, token, req, res) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Length': '0' });
+    res.end();
+    return;
+  }
+  let url;
+  try {
+    url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  } catch {
+    res.writeHead(400, { 'Content-Length': '0' });
+    res.end();
+    return;
+  }
+  if (url.searchParams.get('token') !== token) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': '10' });
+    res.end('forbidden');
+    return;
+  }
+  if (url.pathname === '/file') {
+    await serveLoopbackFile(ctx, req, res, url);
+    return;
+  }
+  res.writeHead(404, { 'Content-Length': '0' });
+  res.end();
+}
+
+/**
+ * @param {import('node:http').ServerResponse} res Node response.
+ * @param {number} status Status code.
+ * @param {string} text Plain text.
+ */
+function nodeText(res, status, text) {
+  const bytes = Buffer.byteLength(text);
+  res.writeHead(status, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': String(bytes),
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(text);
+}
+
+/**
+ * Write one chunk with Node response backpressure and disconnect awareness.
+ * @param {import('node:http').ServerResponse} res Node response.
+ * @param {Uint8Array} data Bytes to write.
+ * @param {AbortSignal} signal Aborted when the client disconnects.
+ */
+async function writeLoopbackChunk(res, data, signal) {
+  if (signal.aborted || res.destroyed || res.writableEnded) throw new Error('media response closed');
+  if (res.write(data)) return;
+  await new Promise((resolve, reject) => {
+    const cleanup = fn => {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onDrain = () => cleanup(resolve);
+    const onClose = () => cleanup(() => reject(new Error('media response closed')));
+    const onAbort = () => cleanup(() => reject(new Error('media response aborted')));
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Stream a workspace file (audio or video) directly over loopback HTTP.
+ * Standard Content-Length on the 206 is what makes the player freely seekable.
+ * @param {object} ctx Host Context.
+ * @param {import('node:http').IncomingMessage} req Node request.
+ * @param {import('node:http').ServerResponse} res Node response.
+ * @param {URL} url Parsed request URL.
+ */
+async function serveLoopbackFile(ctx, req, res, url) {
+  const sessionId = url.searchParams.get('sessionId');
+  const path = url.searchParams.get('path');
+  if (sessionId === null || sessionId.length === 0 || sessionId.length > 256
+    || path === null || path.length === 0 || path.length > 4096) {
+    nodeText(res, 400, 'invalid media reference');
+    return;
+  }
+  const mime = mediaMime(path);
+  if (mime === undefined) {
+    nodeText(res, 403, 'only audio or video files are served');
+    return;
+  }
+  const abort = new AbortController();
+  res.once('close', () => abort.abort());
+  let scope;
+  let stat;
+  try {
+    scope = await ctx.workspaceFiles.scopeOf(sessionId, abort.signal);
+    if (scope === undefined) {
+      nodeText(res, 404, 'session media unavailable');
+      return;
+    }
+    stat = await ctx.workspaceFiles.stat(scope, path, abort.signal);
+  } catch {
+    if (!abort.signal.aborted) nodeText(res, 404, 'media unavailable');
+    return;
+  }
+  const total = stat?.bytes;
+  if (!Number.isSafeInteger(total) || total < 0) {
+    nodeText(res, 404, 'media size unavailable');
+    return;
+  }
+  const range = parseRange(typeof req.headers.range === 'string' ? req.headers.range : null, total);
+  if (range === 'invalid') {
+    res.writeHead(416, { 'Content-Range': `bytes */${total}`, 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+  const start = range === null ? 0 : range.start;
+  const end = range === null ? total - 1 : range.end;
+  const length = total === 0 ? 0 : end - start + 1;
+  const headers = {
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=3600',
+    'Content-Length': String(length),
+    'Content-Type': mime,
+    'X-Content-Type-Options': 'nosniff',
+    ...(range === null ? {} : { 'Content-Range': `bytes ${start}-${end}/${total}` }),
+  };
+  res.writeHead(range === null ? 200 : 206, headers);
+  if (req.method === 'HEAD' || length === 0) {
+    res.end();
+    return;
+  }
+  try {
+    let offset = start;
+    let remaining = length;
+    while (remaining > 0) {
+      const chunkLength = Math.min(AUDIO_CHUNK_BYTES, remaining);
+      const part = await ctx.workspaceFiles.readBytes(scope, path, {
+        range: { offset, length: chunkLength },
+      }, abort.signal);
+      const data = part?.data;
+      if (!(data instanceof Uint8Array) || data.byteLength === 0) throw new Error('short media read');
+      await writeLoopbackChunk(res, data, abort.signal);
+      offset += data.byteLength;
+      remaining -= data.byteLength;
+    }
+    res.end();
+  } catch {
+    if (!res.writableEnded) res.destroy();
+  }
 }
