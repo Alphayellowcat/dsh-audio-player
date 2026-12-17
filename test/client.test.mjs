@@ -51,7 +51,7 @@ const client = definition.factory(name => {
   throw new Error(`unexpected runtime import: ${name}`)
 })
 const {
-  audioItemsFromContent, linksInText, sourceFromUrl, audioMimeFromName,
+  audioItemsFromContent, linksInText, sourceFromUrl, audioMimeFromName, videoMimeFromName,
   typeBadge, formatTime, formatBytes, isAudioFile, sanitizeSource,
 } = client.__test
 
@@ -75,6 +75,9 @@ test('recognizes common audio types and ignores other file attachments', () => {
   assert.equal(audioMimeFromName('a.m4a'), 'audio/mp4')
   assert.equal(audioMimeFromName('a.wav'), 'audio/wav')
   assert.equal(audioMimeFromName('a.mp4'), undefined)
+  assert.equal(videoMimeFromName('Clip.MP4'), 'video/mp4')
+  assert.equal(videoMimeFromName('clip.webm'), 'video/webm')
+  assert.equal(videoMimeFromName('a.mp3'), undefined)
   assert.equal(audioMimeFromName('a'), undefined)
   assert.equal(typeBadge('a.mp3', 'audio/mpeg'), 'MP3')
   assert.equal(typeBadge('noext', 'audio/ogg'), 'OGG')
@@ -213,10 +216,14 @@ test('registers its own node, tail, document renderer, tab, title, and body with
   assert.ok(store.slots.has(`sidebar.right.pane.tab:${TAB_ID}`))
   assert.deepEqual(store.documentPreviews.map(definition => [definition.id, definition.loading, definition.priority]), [
     [`${PACKAGE}:audio-document`, 'bytes-complete', 'extension'],
+    [`${PACKAGE}:video-document`, 'renderer', 'extension'],
   ])
   assert.ok(store.documentPreviews[0].extensions.includes('mp3'))
   assert.ok(store.documentPreviews[0].binaryExtensions.includes('flac'))
+  assert.ok(store.documentPreviews[1].extensions.includes('mp4'))
+  assert.ok(store.documentPreviews[1].binaryExtensions.includes('webm'))
   assert.ok(store.slots.has(`sidebar.right.tab.document:${PACKAGE}:audio-document`))
+  assert.ok(store.slots.has(`sidebar.right.tab.document:${PACKAGE}:video-document`))
   assert.equal(store.types.length, 1)
   assert.equal(store.types[0].kind, TAB_KIND)
   assert.equal(store.types[0].id, TAB_ID)

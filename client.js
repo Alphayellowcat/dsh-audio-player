@@ -90,6 +90,12 @@ window.__ModuleLoader__.load({
       wma: 'audio/x-ms-wma',
     })
 
+    const VIDEO_MIME = Object.freeze({
+      m4v: 'video/mp4',
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+    })
+
     const EXTENSIONS = Object.keys(AUDIO_MIME)
     const ACCEPT = ['audio/*', ...EXTENSIONS.map(extension => `.${extension}`)].join(',')
 
@@ -149,6 +155,10 @@ window.__ModuleLoader__.load({
 .dsh-audio-preview-empty-hint { margin: 0; max-width: 280px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 19px; }
 .dsh-audio-preview-note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 19px; }
 .dsh-audio-preview-alert { margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 19px; }
+.dsh-video-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dsh-video-head .dsh-audio-name { flex: 1 1 auto; }
+.dsh-video-player { display: block; width: 100%; max-height: 70vh; min-height: 120px; border-radius: 12px; background: #000; outline: none; }
+.dsh-video-player:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dsh-audio-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 220px; color: inherit; }
 .dsh-audio-title svg { flex: none; color: var(--dsw-alias-brand-primary); }
 .dsh-audio-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -187,6 +197,11 @@ window.__ModuleLoader__.load({
       'preview.note': 'This preview player and the audio cards each have their own playback instance. Different audios can play at the same time.',
       'preview.loadingLocal': 'Loading this local audio…',
       'preview.missingLocal': 'This local audio is no longer stored in this browser. Choose it again from local audio above the composer.',
+      'video.title': 'Video player',
+      'video.kicker': 'Video preview',
+      'video.loading': 'Loading video…',
+      'video.note': 'Plays in the right-side preview with native browser controls. Seeking and fullscreen depend on the browser decoder.',
+      'video.loadFailed': 'This video could not be played in the browser.',
     })
 
     const ZH = Object.freeze({
@@ -221,6 +236,11 @@ window.__ModuleLoader__.load({
       'preview.note': '此预览播放器与消息音频卡片各自持有独立播放实例，不同音频可以同时播放。',
       'preview.loadingLocal': '正在读取这个本机音频…',
       'preview.missingLocal': '这个本机音频已不在此浏览器中保存，请在输入框上方重新选择。',
+      'video.title': '视频播放器',
+      'video.kicker': '视频预览',
+      'video.loading': '正在加载视频…',
+      'video.note': '视频在右侧预览栏中使用浏览器原生控件播放；能否拖动和全屏取决于浏览器的解码支持。',
+      'video.loadFailed': '浏览器无法播放这个视频。',
     })
 
     const LOCALES = Object.freeze({
@@ -237,6 +257,11 @@ window.__ModuleLoader__.load({
     /** @param {string} name @returns {string | undefined} MIME inferred from a common audio suffix. */
     function audioMimeFromName(name) {
       return AUDIO_MIME[extensionOf(name)]
+    }
+
+    /** @param {string} name @returns {string | undefined} MIME inferred from a common video suffix. */
+    function videoMimeFromName(name) {
+      return VIDEO_MIME[extensionOf(name)]
     }
 
     /** @param {File} file @returns {boolean} whether local selection accepts this file as audio. */
@@ -1461,6 +1486,22 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function resourceFileFromAddress(address) {
+      const prefix = 'dsh-resource://file/session/'
+      if (typeof address !== 'string' || !address.startsWith(prefix)) return null
+      const end = address.search(/[?#]/)
+      const rest = address.slice(prefix.length, end === -1 ? undefined : end).split('/')
+      if (rest.length < 2 || rest[0] === '') return null
+      try {
+        return {
+          sessionId: decodeURIComponent(rest[0]),
+          path: rest.slice(1).map(decodeURIComponent).join('/'),
+        }
+      } catch {
+        return null
+      }
+    }
+
     function AudioDocumentBody({ content, resourceAddress, sessionId, t, positionStore }) {
       const name = resourceAudioName(resourceAddress)
       const mime = audioMimeFromName(name) ?? 'audio/*'
@@ -1479,6 +1520,101 @@ window.__ModuleLoader__.load({
             blob, variant: 'preview', positionStore, instanceKey: `document:${resourceAddress}`,
           }),
         h('p', { className: 'dsh-audio-preview-note' }, t('preview.note')),
+      )
+    }
+
+    function VideoDocumentBody({ content, resourceAddress, t, readAll, readRange }) {
+      const name = resourceAudioName(resourceAddress)
+      const mime = videoMimeFromName(name) ?? 'video/mp4'
+      const revision = content?.kind === 'renderer' ? content.revision : null
+      const [view, setView] = useState({ status: 'loading', url: null, loaded: 0, total: 0 })
+      const [failed, setFailed] = useState(false)
+
+      useEffect(() => {
+        let alive = true
+        const controller = new AbortController()
+        let objectUrl = null
+        setFailed(false)
+        const run = async () => {
+          if (content?.kind === 'bytes' && content.data !== undefined) {
+            objectUrl = URL.createObjectURL(new Blob([content.data], { type: mime }))
+            if (!alive) return
+            setView({ status: 'ready', url: objectUrl, loaded: content.data.byteLength, total: content.data.byteLength })
+            return
+          }
+          if (content?.kind !== 'renderer') return
+          setView({ status: 'loading', url: null, loaded: 0, total: 0 })
+          try {
+            const file = resourceFileFromAddress(resourceAddress)
+            if (file === null) throw new Error('invalid file resource')
+            let parts
+            let loaded = 0
+            const whole = await readAll(file.sessionId, file.path, controller.signal)
+            if (whole?.ok === true && whole.value?.data !== undefined) {
+              parts = [whole.value.data]
+              loaded = whole.value.data.byteLength
+            } else {
+              parts = []
+              let total = 0
+              for (;;) {
+                const length = 1024 * 1024
+                const part = await readRange(file.sessionId, file.path, loaded, length, controller.signal)
+                if (part?.ok !== true || part.value?.data === undefined) throw new Error('video chunk read failed')
+                const bytes = part.value.data
+                if (typeof part.value.bytes === 'number') total = part.value.bytes
+                if (bytes.byteLength === 0) break
+                parts.push(bytes)
+                loaded += bytes.byteLength
+                if (alive) setView({ status: 'loading', url: null, loaded, total: total || loaded })
+                if (part.value.eof === true || bytes.byteLength < length) break
+              }
+              if (total > 0 && loaded !== total) throw new Error('video read was truncated')
+            }
+            if (!alive) return
+            objectUrl = URL.createObjectURL(new Blob(parts, { type: mime }))
+            setView({ status: 'ready', url: objectUrl, loaded, total: loaded })
+            content.loaded?.(`video:${loaded}`)
+          } catch {
+            if (!alive || controller.signal.aborted) return
+            setView({ status: 'error', url: null, loaded: 0, total: 0 })
+            content.failed?.()
+          }
+        }
+        void run()
+        return () => {
+          alive = false
+          controller.abort()
+          if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
+        }
+      }, [revision, resourceAddress, mime])
+
+      const loadingText = view.total > 0
+        ? `${t('video.loading')} ${formatBytes(view.loaded)} / ${formatBytes(view.total)}`
+        : t('video.loading')
+      const body = view.status === 'loading'
+        ? h('p', { className: 'dsh-audio-preview-note' }, loadingText)
+        : view.status === 'error' || failed
+          ? h('div', { className: 'dsh-audio-preview-alert', role: 'alert' },
+            h('span', null, t('video.loadFailed')),
+            content?.kind === 'renderer' && typeof content.reload === 'function' && h('button', {
+              type: 'button', className: 'dsh-audio-link-button', onClick: () => content.reload(),
+            }, t('player.retry')),
+          )
+          : h('video', {
+            className: 'dsh-video-player', src: view.url, controls: true, playsInline: true,
+            preload: 'metadata', 'aria-label': t('video.title'),
+            onError: () => setFailed(true),
+          })
+
+      return h('div', { className: 'dsh-audio-viewer dsh-audio-preview', 'data-dsh-video-document': '' },
+        h(StyleTag),
+        h('div', { className: 'dsh-audio-preview-kicker' }, h(WaveIcon, { size: 16 }), h('span', null, t('video.kicker'))),
+        h('div', { className: 'dsh-video-head' },
+          h('span', { className: 'dsh-audio-name' }, name),
+          h('span', { className: 'dsh-audio-type' }, typeBadge(name, mime)),
+        ),
+        body,
+        h('p', { className: 'dsh-audio-preview-note' }, t('video.note')),
       )
     }
 
@@ -1551,6 +1687,7 @@ window.__ModuleLoader__.load({
         linksInText,
         sourceFromUrl,
         audioMimeFromName,
+        videoMimeFromName,
         typeBadge,
         formatTime,
         formatBytes,
@@ -1564,6 +1701,8 @@ window.__ModuleLoader__.load({
         const localLibrary = createLocalLibrary()
         const readFileBytes = (sessionId, path, signal) =>
           ctx.remote.workspaceFiles.readBytes(sessionId, path, {}, signal)
+        const readFileRange = (sessionId, path, offset, length, signal) =>
+          ctx.remote.workspaceFiles.readBytes(sessionId, path, { range: { offset, length } }, signal)
 
         ctx.effect(() => ctx.locale.register(NS, LOCALES), 'dsh-audio-viewer: dictionaries')
 
@@ -1691,6 +1830,24 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('sidebar.right.tab.document', () => ctx.slots.register({
           name: 'sidebar.right.tab.document', key: AUDIO_DOCUMENT_ID, locale: NS,
         }, AudioDocumentView))
+
+        const VIDEO_DOCUMENT_ID = `${PACKAGE}:video-document`
+        const VIDEO_EXTENSIONS = Object.keys(VIDEO_MIME)
+        ctx.effect(() => ctx.documentPreviews.register({
+          id: VIDEO_DOCUMENT_ID,
+          extensions: VIDEO_EXTENSIONS,
+          binaryExtensions: VIDEO_EXTENSIONS,
+          priority: 'extension',
+          title: () => t('video.title'),
+          loading: 'renderer',
+          wrap: false,
+        }), 'dsh-audio-viewer: video document preview metadata')
+        const VideoDocumentView = props => h(VideoDocumentBody, {
+          ...props, readAll: readFileBytes, readRange: readFileRange,
+        })
+        ctx.slots.inject('sidebar.right.tab.document', () => ctx.slots.register({
+          name: 'sidebar.right.tab.document', key: VIDEO_DOCUMENT_ID, locale: NS,
+        }, VideoDocumentView))
 
         /*
          * Chat's Markdown anchors are the only public DOM representation of an
